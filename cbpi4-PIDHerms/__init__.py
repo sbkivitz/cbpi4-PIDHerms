@@ -15,6 +15,8 @@ import datetime
                              description="Width of the HLT overshoot band while the mash tun holds only water, i.e. during Mash In before the grain goes in. DeltaTemp is a compromise between ramp rate and not cooking enzymes in the coil - but there are no enzymes in the tun yet, so that compromise is being paid for nothing. Measured on a 30 L / 6.5 kW HERMS heating tap water to a 163 F strike: at DeltaTemp 5.4 F the ramp takes 64 min and 13.6 of those are spent on the final 5 F; at 12 F it is 54 min with 5.2 on the final 5 F. Returns flatten past about 18 F because the element saturates. Leave blank to use DeltaTemp and change nothing. The wider band applies only from the start of Mash In until strike temperature is reached, which is exactly the window in which the tun is known to be grain-free."),
              Property.Number(label="MashIn_Pump_Within", configurable=True,
                              description="Mash In only, while the tun holds water and no grain: keep the pump off and heat the HLT alone until it is within this many degrees of the mash target, then ask you to start the wort pump - so hot water runs through the hoses for the end of the heat-up only. The element runs flat out either way, so the heat-up takes about as long. Set it wider than the HLT element's proportional band, about 100 / HLT_P degrees, or the element backs off while it waits. If the HLT stops warming while it waits, you are asked for the pump anyway, with a warning. Leave blank to be asked for the pump from the start. The pump never starts by itself: until you start it, nothing heats the mash through the coil."),
+             Property.Number(label="Rest_DeltaTemp", configurable=True,
+                             description="With grain in: the most the HLT is held over the mash target once the mash has reached it, in the configured unit. While the mash is still under the target, the HLT may be over it by this plus however far under the mash is, up to DeltaTemp, so the HLT comes down as the mash nears the target and its heat can't carry the mash over a rest, or over the next step's target at the end of a ramp. The wort leaving the coil is no hotter than the HLT, so the enzymes see this little too. In a cold room, where that would hold the mash under the target, the HLT is let up, as far as DeltaTemp, until the mash holds within a quarter of a degree F (0.15 C) of the target, and comes back down as the mash reaches it. Smaller keeps the mash further from going over. Leave blank for 2 F (1.1 C). Set it to DeltaTemp or more for the HLT to run as before."),
              Property.Number(label="P", configurable=True, default_value=2.0,
                              description="P value of the mash (outer) PID, in degrees of HLT offset per degree of mash error. NOTE: these are NOT heater-percent gains and must not be taken from the PID AutoTune plugin - use HLT_P/HLT_I/HLT_D for that."),
              Property.Number(label="I", configurable=True, default_value=0.005,
@@ -72,13 +74,16 @@ class PID_HERMS(CBPiKettleLogic):
     # bounds a frozen mash probe before an active HERMS can drift badly.
     DEFAULT_SENSOR_STALE_SECONDS = 300
     # What run() takes each setting left empty as (blank_defaults). The
-    # temperature limits are Celsius, and DeltaTemp is in Celsius degrees;
-    # blank_defaults() gives them in the configured unit. Not here, because an
-    # empty one is not a number but a way of working: MashIn_DeltaTemp (it is
-    # DeltaTemp), MashIn_Pump_Within (the pump is asked for from the start), and
-    # the links HLT_Sensor and HLT_Kettle (found from HLT_Sensor).
+    # temperature limits are Celsius, and DeltaTemp and Rest_DeltaTemp are in
+    # Celsius degrees; blank_defaults() gives them in the configured unit. Not
+    # here, because an empty one is not a number but a way of working:
+    # MashIn_DeltaTemp (it is DeltaTemp), MashIn_Pump_Within (the pump is asked
+    # for from the start), and the links HLT_Sensor and HLT_Kettle (found from
+    # HLT_Sensor).
     BLANK = {
         "DeltaTemp": 3.0,
+        # 2 F, given in Celsius as DeltaTemp is.
+        "Rest_DeltaTemp": 10.0 / 9.0,
         "P": 2.0,
         "I": 0.005,
         "D": 0.0,
@@ -171,6 +176,109 @@ class PID_HERMS(CBPiKettleLogic):
     #: right now - the step's heat-stall watch in particular. Starts True so a
     #: logic that has not completed a cycle yet is not assumed broken.
     heat_available = True
+
+    #: The narrowest rest band used, whatever Rest_DeltaTemp says: the outer
+    #: PID's ceiling has to stay above its floor of 0.
+    MIN_REST_BAND = 0.1
+    #: How much higher the HLT may be for each degree the mash is still under
+    #: its target, over Rest_DeltaTemp (_rest_band).
+    REST_BAND_PER_DEGREE = 1.0
+    #: How close under its target the rest band holds the mash in a cold room,
+    #: by unit (_learn_rest_extra): well inside the step's own "reached"
+    #: tolerance (CBPiStep.target_reached, 0.5 F / 0.3 C), so the rest's timer
+    #: starts, and inside SENSOR_SETTLED_BAND, so the probes' watch takes a mash
+    #: held there as held, not stuck.
+    REST_HOLD_WITHIN = {"C": 0.15, "F": 0.25}
+    #: How fast the rest band's extra moves, in degrees a second for each
+    #: degree the mash sits off REST_HOLD_WITHIN under its target: about a
+    #: degree and a half a minute for a mash held a degree under.
+    REST_EXTRA_RATE = 1.0 / 40.0
+    #: The mash counts as held back, for the extra to rise, once it has not
+    #: risen this much, by unit, in REST_SETTLED_SECONDS - a ramp's own climb is
+    #: faster - so the extra waits while a ramp is still climbing towards its
+    #: target and never winds up on the way, but doesn't wait for a mash
+    #: creeping up the last degree.
+    REST_SETTLED_RISE = {"C": 0.28, "F": 0.5}
+    REST_SETTLED_SECONDS = 60.0
+
+    def _rest_band(self, band, target_temp, current_temp):
+        """With grain in: how far over the mash's target the outer loop may ask
+        for the HLT now. Once the mash is at its target, Rest_DeltaTemp, plus
+        any extra a cold room has been found to need (_learn_rest_extra);
+        while it is still under, that plus however far under it is; never more
+        than `band` (DeltaTemp).
+
+        A HERMS can heat the mash but never cool it, and the HLT's heat goes on
+        reaching the mash for as long as the wort pump runs, whatever the
+        element is asked for. Held DeltaTemp over the target as the mash
+        arrives, the HLT carries the mash over the rest, or over the next
+        step's target at the end of a ramp. With the HLT and the mash holding
+        about the same heat per degree, an HLT no more over the target than
+        the mash is under it, plus Rest_DeltaTemp, brings the two to no more
+        than about half of Rest_DeltaTemp over the target - and the rest's
+        losses take that. Far from the target it is DeltaTemp, so a ramp is
+        as fast as before; at the target it is the little that holds the rest
+        against its losses. The wort coming out of the coil is no hotter than
+        the HLT, so the enzymes see that little too.
+
+        None, an unset rest_delta, or a target or reading that isn't a number:
+        `band`, as before.
+        """
+        cap = getattr(self, "rest_delta", None)
+        if cap is None:
+            return band
+        try:
+            short = float(target_temp) - float(current_temp)
+            cap = float(cap) + float(getattr(self, "_rest_extra", 0.0))
+        except (TypeError, ValueError):
+            return band
+        if not (math.isfinite(short) and math.isfinite(cap)):
+            return band
+        return max(self.MIN_REST_BAND, min(band, cap + self.REST_BAND_PER_DEGREE * max(0.0, short)))
+
+    def _learn_rest_extra(self, target_temp, current_temp, seconds):
+        """In a cold room the rest's losses need the HLT further over the target
+        than Rest_DeltaTemp, and held at the rest band the mash settles under
+        the target: a degree or more under, flat, which the probes' watch would
+        take for a stuck probe. So while the rest band is what holds the HLT
+        back (the outer loop asking for all of it) and the mash sits more than
+        REST_HOLD_WITHIN under its target, the band's extra rises, as far as
+        DeltaTemp; with the mash closer than that, or over, it comes back
+        down. It settles where the mash holds REST_HOLD_WITHIN under the target:
+        the least the room needs, found rather than guessed. Kept for this
+        logic's run only: each step learns its own."""
+        cap = getattr(self, "rest_delta", None)
+        if cap is None:
+            return
+        try:
+            short = float(target_temp) - float(current_temp)
+            extra = float(getattr(self, "_rest_extra", 0.0))
+            ceiling = float(getattr(self.pid, "_outputMax", self.delta))
+            asked = float(getattr(self.pid, "_lastOutput", 0.0))
+        except (TypeError, ValueError, AttributeError):
+            return
+        if not (math.isfinite(short) and math.isfinite(extra)):
+            return
+        hold = self.REST_HOLD_WITHIN.get(getattr(self, "TEMP_UNIT", "C"), self.REST_HOLD_WITHIN["F"])
+        held_back = ceiling < float(self.delta) - 1e-9 and asked >= ceiling - 1e-9
+        settled = self._rest_settled(float(current_temp))
+        if short > hold and not (held_back and settled):
+            return
+        extra += self.REST_EXTRA_RATE * (short - hold) * float(seconds)
+        self._rest_extra = max(0.0, min(float(self.delta) - float(cap), extra))
+
+    def _rest_settled(self, current_temp):
+        """Has the mash stopped climbing: no rise of REST_SETTLED_RISE in REST_SETTLED_SECONDS of brewing time? A
+        new low moves the mark down but not its time, so a mash sinking under the target counts as settled."""
+        now = clock.now()
+        rise = self.REST_SETTLED_RISE.get(getattr(self, "TEMP_UNIT", "C"), self.REST_SETTLED_RISE["F"])
+        mark = getattr(self, "_rest_mark", None)
+        if mark is None or current_temp >= mark[0] + rise:
+            self._rest_mark = (current_temp, now)
+            return False
+        if current_temp < mark[0]:
+            self._rest_mark = (current_temp, mark[1])
+        return now - mark[1] >= self.REST_SETTLED_SECONDS
 
     def _clamp_hlt_setpoint(self, hlt_setpoint, target_temp):
         """Cap the HLT demand at the mash target when nothing is flowing.
@@ -427,6 +535,7 @@ class PID_HERMS(CBPiKettleLogic):
             values[label] = cls._absolute_in(values[label], unit)
         if unit != "C":
             values["DeltaTemp"] = float(values["DeltaTemp"]) * 9.0 / 5.0
+            values["Rest_DeltaTemp"] = float(values["Rest_DeltaTemp"]) * 9.0 / 5.0
         return values
 
     def _temp_default(self, celsius):
@@ -1456,16 +1565,22 @@ class PID_HERMS(CBPiKettleLogic):
                     self.delta if getattr(self, "grain_present", True)
                     else getattr(self, "mashin_delta", self.delta)
                 )
+                # With grain in, the HLT comes down to the rest's band as the
+                # mash nears its target (_rest_band).
+                if getattr(self, "grain_present", True):
+                    wanted_band = self._rest_band(wanted_band, target_temp, current_temp)
                 if wanted_band != active_band:
                     try:
                         self.pid.set_output_max(wanted_band)
                         self._active_band = active_band = wanted_band
-                        logging.info(
-                            "PIDHerms: HLT band now %s %s (%s)",
-                            wanted_band, self.TEMP_UNIT,
-                            "grain in" if getattr(self, "grain_present", True)
-                            else "water only",
-                        )
+                        kind = ("grain in" if getattr(self, "grain_present", True)
+                                else "water only")
+                        if kind != getattr(self, "_band_kind", None):
+                            self._band_kind = kind
+                            logging.info(
+                                "PIDHerms: HLT band now %s %s (%s)",
+                                round(wanted_band, 2), self.TEMP_UNIT, kind,
+                            )
                     except Exception as e:  # noqa: BLE001
                         logging.error("PIDHerms: could not change band: %s", e)
 
@@ -1479,6 +1594,8 @@ class PID_HERMS(CBPiKettleLogic):
                     target_temp + self.pid.calc(current_temp, target_temp),
                     target_temp,
                 )
+                if getattr(self, "grain_present", True) and mash_pumping:
+                    self._learn_rest_extra(target_temp, current_temp, self.sample_time)
 
                 # Show it. While the cascade is running the HLT is not being
                 # held at its own configured target, it is being driven to this
@@ -1513,14 +1630,24 @@ class PID_HERMS(CBPiKettleLogic):
                     saturated_seconds += self.sample_time
                     if saturated_seconds >= self.SATURATION_WARN_SECONDS and not band_warning_sent:
                         band_warning_sent = True
-                        self.cbpi.notify(
-                            "PIDHerms",
-                            "DeltaTemp ({}) may be too small for this system - the HLT "
-                            "has been held at its limit and the mash has stopped short "
-                            "of target. Increase DeltaTemp if the mash cannot hold "
-                            "setpoint.".format(self.delta),
-                            NotificationType.WARNING,
-                        )
+                        if active_band < self.delta - 1e-9:
+                            # Held at the rest's band: the mash sits a little
+                            # under its target by design rather than risk going
+                            # over it, so this is said in the log only.
+                            logging.info(
+                                "PIDHerms: the mash is holding %.1f %s under its %.1f %s "
+                                "target with the HLT at the most Rest_DeltaTemp (%g) allows",
+                                target_temp - current_temp, self.TEMP_UNIT, target_temp,
+                                self.TEMP_UNIT, getattr(self, "rest_delta", 0.0))
+                        else:
+                            self.cbpi.notify(
+                                "PIDHerms",
+                                "DeltaTemp ({}) may be too small for this system - the HLT "
+                                "has been held at its limit and the mash has stopped short "
+                                "of target. Increase DeltaTemp if the mash cannot hold "
+                                "setpoint.".format(self.delta),
+                                NotificationType.WARNING,
+                            )
                 else:
                     saturated_seconds = 0
                     band_warning_sent = False
@@ -1778,6 +1905,17 @@ class PID_HERMS(CBPiKettleLogic):
             self.mashin_delta = max(
                 self.delta, self._float_prop("MashIn_DeltaTemp", self.delta)
             )
+            # With grain in, the HLT comes down to this over the target as the
+            # mash reaches it (_rest_band). Not a number, or not over 0: its
+            # default, and the brewer is told.
+            self.rest_delta = self._float_prop("Rest_DeltaTemp", blank["Rest_DeltaTemp"])
+            if self.rest_delta <= 0:
+                self._tell_config(
+                    "Rest_DeltaTemp is set to {:g}. It has to be more than 0, so "
+                    "{:g} {} is used instead.".format(
+                        self.rest_delta, blank["Rest_DeltaTemp"], self.TEMP_UNIT)
+                )
+                self.rest_delta = float(blank["Rest_DeltaTemp"])
             # True unless a step positively tells us otherwise, so every rest,
             # ramp and mashout behaves exactly as before.
             if not hasattr(self, "grain_present"):
@@ -1879,8 +2017,8 @@ class PID_HERMS(CBPiKettleLogic):
                 )
 
             logging.info(
-                "PIDHerms outer P:{} I:{} D:{} band:{} / inner P:{} I:{} D:{} {} {}".format(
-                    p, i, d, self.delta, hp, hi, hd, self.kettle, self.heater
+                "PIDHerms outer P:{} I:{} D:{} band:{} rest band:{} / inner P:{} I:{} D:{} {} {}".format(
+                    p, i, d, self.delta, round(self.rest_delta, 2), hp, hi, hd, self.kettle, self.heater
                 )
             )
 
