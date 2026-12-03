@@ -8,6 +8,7 @@
   - **Inner (HLT) loop** modulates the heater power to hold the HLT at that setpoint.
 - This bounds how far the HLT overshoots the mash target (protecting the enzymes in the coil) while eliminating the on/off heater "bang-bang" behaviour of the previous single-loop cap.
 - Because the outer loop backs the HLT setpoint off as the mash approaches target, the HLT settles at the smallest offset your system actually needs rather than sitting at a fixed offset above the mash. Widening `DeltaTemp` raises the ceiling, not the resting HLT temperature.
+- With grain in, the band narrows near the target: once the mash is at a rest the HLT is held at most `Rest_DeltaTemp` over it (blank: 2 F / 1.1 C), and on the way there at most that plus however far under the mash is, never more than `DeltaTemp`. A HERMS can heat the mash but never cool it, so this keeps the heat the HLT holds from carrying the mash over a rest, or over the next step's target at the end of a ramp.
 - PID AutoTune (https://github.com/avollkopf/cbpi4-PIDAutoTune) measures mash response to **heater power**, so its output applies to the inner loop only: use it for `HLT_P` / `HLT_I` / `HLT_D`. The outer `P` / `I` / `D` are in different units (see below) and must not be taken from AutoTune.
 - Above `Max PID Temp` it heats at max output (mashout ramp); above `Max Boil Temp` it uses the configurable boil power.
 - If the HLT sensor stops reading, the heater holds its last power for a few cycles and is then switched off, with a notification. This applies in **every** mode, including the mashout ramp and the boil, where the controller would otherwise command full power without consulting the HLT at all. Nothing else bounds HLT temperature: `Max Boil Temp`, `Max PID Temp` and `Max Pump Temp` are all measured on the **mash** sensor.
@@ -30,7 +31,7 @@
 	- HLT Sensor: Sensor that measures your HLT temperature
 	- DeltaTemp: How far above the mash target the HLT is allowed to run, in degrees. The mash loop raises the HLT setpoint within this band when it wants heat and eases it back toward `mash_target` as the mash reaches setpoint, so at rest the HLT sits close to the mash temperature. How much offset your rig needs depends on insulation, hose length/run, and HERMS coil surface area and efficiency, so there is no universally correct value - tune it to your system. Lower tracks the mash more tightly and is gentler on enzymes but ramps slower; higher ramps faster but risks denaturing enzymes in the coil. A HERMS can only move heat while the HLT is hotter than the wort, so values of 0 or less are raised to a small floor. If the band is too narrow for your system the mash will hold below setpoint; the plugin detects this and notifies you to increase DeltaTemp rather than silently running cold. Default: 3, which is a reasonable starting point in Celsius. In Fahrenheit 3 degrees is tight (about 1.7 C) - most F rigs will want 5-8. Values below 1 C / 2 F are raised to that floor.
 	- MashIn_Pump_Within: Mash In only, while the tun holds water and no grain. The pump stays off and the HLT heats alone until it is within this many degrees of the mash target; then you are asked to start the pump, which runs until the grain goes in. Hot water then circulates through the hoses for the end of the heat-up only. The element runs flat out either way, so the heat-up takes about as long. "Near the target" is judged on the HLT, because the mash probe at the coil outlet reads still water while nothing flows. Set it wider than the element's proportional band, about 100 / HLT_P degrees (7 F at HLT_P 15), or the element backs off while it waits. If the HLT stops warming for 10 minutes while its element is on - the selector on the boil kettle, a dead element or SSR - you are asked for the pump anyway, with a warning. Blank asks for the pump from the start.
-	- Rest_DeltaTemp: with grain in, the most the HLT is held over the mash target once the mash has reached it. While the mash is still under the target the HLT may be over it by this plus however far under the mash is, up to DeltaTemp. So the HLT comes down as the mash nears the target, and the heat it holds can't carry the mash over a rest, or over the next step's target at the end of a ramp; the wort leaving the coil is no hotter than the HLT, so the enzymes see this little too. In a cold room, where that would hold the mash under the target, the HLT is let up, as far as DeltaTemp, until the mash holds within a quarter of a degree F (0.15 C) of the target, and it comes back down as the mash reaches it. Blank is 2 F (1.1 C). Set it to DeltaTemp or more for the HLT to run as before. A HERMS can't cool: the water left in the HLT after the strike is still at the strike temperature, and only the brewer's jug of cold water (CraftBeerPi's jug, poured into the HLT with the malt) brings it down to the rest.
+	- Rest_DeltaTemp: with grain in, the most the HLT is held over the mash target once the mash has reached it. While the mash is still under the target the HLT may be over it by this plus however far under the mash is, up to DeltaTemp. So the HLT comes down as the mash nears the target, and the heat it holds can't carry the mash over a rest, or over the next step's target at the end of a ramp; the wort leaving the coil is no hotter than the HLT, so the enzymes see this little too. In a cold room, where that would hold the mash under the target, the HLT is let up, as far as DeltaTemp, until the mash holds within a quarter of a degree F (0.15 C) of the target, and it comes back down as the mash reaches it. Blank is 2 F (1.1 C); not a number, or 0 or less, is 2 F too, with a notification. Set it to DeltaTemp or more for the HLT to run as before. Like the rest of the plugin it reads only the mash tun's own sensor and HLT Sensor: a second probe in the mash tun, where a rig has one, is for your eyes, and nothing here reads it. A HERMS can't cool: the water left in the HLT after the strike is still at the strike temperature, and only the brewer's jug of cold water (CraftBeerPi's jug, poured into the HLT with the malt) brings it down to the rest.
 - Left empty, a setting takes the value in the plugin's `BLANK` table, with the temperature limits, DeltaTemp and Rest_DeltaTemp in the server's unit: on a Fahrenheit rig Max_Pump_Temp and Max_PID_Temp are 190.4, Max_Boil_Temp 208.4, DeltaTemp 5.4 and Rest_DeltaTemp 2. The plugin tells CraftBeerPi these values (`blank_defaults`), so the Hardware page can show them and offer to fill them in. MashIn_DeltaTemp and MashIn_Pump_Within have none: empty, each is a way of working, not a number.
 
 ## Tuning, in order
@@ -46,23 +47,37 @@ reasonable starting point for a typical electric HLT.
 Check it before going further: set an HLT target, and confirm it settles without
 oscillating or overshooting by more than a degree or so.
 
-**2. `DeltaTemp`** — start at 3 (C). Run a mash and watch the resting HLT
-temperature once the mash is holding target:
+**2. `DeltaTemp`** — start at 3 (C). It is the ceiling on a ramp, while the mash is
+well under its target; at a rest `Rest_DeltaTemp` holds the HLT closer. Watch a ramp from
+one rest to the next:
 
 | What you see | What it means | Do |
 |---|---|---|
-| HLT settles a degree or two above the mash and holds | correct | nothing |
+| Mash climbs at a rate you're happy with and reaches the target | correct | nothing |
 | Mash never reaches target; you get the "DeltaTemp may be too small" notification | the band cannot cover your heat loss | raise by 2 and repeat |
-| HLT sits pinned at `mash + DeltaTemp` the whole rest | same as above | raise by 2 and repeat |
-| Mash overshoots on arrival | band wider than needed | lower by 1 |
+| HLT sits pinned at `mash + DeltaTemp` the whole ramp, and the ramp is slow | the band limits the ramp | raise by 2 if you want it faster |
 
 The offset your rig needs depends on insulation, hose run and coil area, so there is
 no correct value to copy. What you are looking for is the smallest band that still
-lets the mash hold setpoint.
+lets the mash reach its targets.
 
-**3. Outer loop (`P` / `I` / `D`)** — usually leave these alone. They are in
+**3. `Rest_DeltaTemp`** — leave it blank (2 F / 1.1 C) to start. Watch the mash as it
+reaches a rest:
+
+| What you see | What it means | Do |
+|---|---|---|
+| Mash reaches the rest and holds there | correct | nothing |
+| Mash goes over the rest as it arrives | the HLT still holds too much heat | lower by 0.5 |
+| Mash sits under the rest a long time before the step's timer starts | the band is narrow for your heat loss | raise by 0.5 |
+
+A mash that holds a little under its rest at the HLT's limit is said in the log only
+("the mash is holding … under its … target with the HLT at the most Rest_DeltaTemp …
+allows"): it is held there on purpose, rather than risk going over.
+
+**4. Outer loop (`P` / `I` / `D`)** — usually leave these alone. They are in
 **degrees of HLT offset per degree of mash error**, so `P = 2.0` means a 1 C mash
-error asks for 2 C of HLT offset, bounded by `DeltaTemp`.
+error asks for 2 C of HLT offset, bounded by `DeltaTemp` (with grain in, by the rest band
+near a target).
 
 | Symptom | Change |
 |---|---|
