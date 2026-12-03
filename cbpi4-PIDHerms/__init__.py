@@ -16,7 +16,7 @@ import datetime
              Property.Number(label="MashIn_Pump_Within", configurable=True,
                              description="Mash In only, while the tun holds water and no grain: keep the pump off and heat the HLT alone until it is within this many degrees of the mash target, then ask you to start the wort pump - so hot water runs through the hoses for the end of the heat-up only. The element runs flat out either way, so the heat-up takes about as long. Set it wider than the HLT element's proportional band, about 100 / HLT_P degrees, or the element backs off while it waits. If the HLT stops warming while it waits, you are asked for the pump anyway, with a warning. Leave blank to be asked for the pump from the start. The pump never starts by itself: until you start it, nothing heats the mash through the coil."),
              Property.Number(label="Rest_DeltaTemp", configurable=True,
-                             description="With grain in: the most the HLT is held over the mash target once the mash has reached it, in the configured unit. While the mash is still under the target, the HLT may be over it by this plus however far under the mash is, up to DeltaTemp, so the HLT comes down as the mash nears the target and its heat can't carry the mash over a rest, or over the next step's target at the end of a ramp. The wort leaving the coil is no hotter than the HLT, so the enzymes see this little too. In a cold room, where that would hold the mash under the target, the HLT is let up, as far as DeltaTemp, until the mash holds within a quarter of a degree F (0.15 C) of the target, and comes back down as the mash reaches it. Smaller keeps the mash further from going over. Leave blank for 2 F (1.1 C). Set it to DeltaTemp or more for the HLT to run as before."),
+                             description="With grain in: the most the HLT is held over the mash target once the mash has reached it, in the configured unit. While the mash is still under the target, the HLT may be over it by this plus however far under the mash is, up to DeltaTemp, so the HLT comes down as the mash nears the target and its heat can't carry the mash over a rest, or over the next step's target at the end of a ramp. The wort leaving the coil is no hotter than the HLT, so the enzymes see this little too. In a cold room, where that would hold the mash under the target, the HLT is let up, as far as DeltaTemp, until the mash holds within 0.45 F (0.25 C) of the target by its probe, and comes back down as the mash reaches it. Smaller keeps the mash further from going over. Leave blank for 2 F (1.1 C). Set it to DeltaTemp or more for the HLT to run as before."),
              Property.Number(label="P", configurable=True, default_value=2.0,
                              description="P value of the mash (outer) PID, in degrees of HLT offset per degree of mash error. NOTE: these are NOT heater-percent gains and must not be taken from the PID AutoTune plugin - use HLT_P/HLT_I/HLT_D for that."),
              Property.Number(label="I", configurable=True, default_value=0.005,
@@ -183,12 +183,16 @@ class PID_HERMS(CBPiKettleLogic):
     #: How much higher the HLT may be for each degree the mash is still under
     #: its target, over Rest_DeltaTemp (_rest_band).
     REST_BAND_PER_DEGREE = 1.0
-    #: How close under its target the rest band holds the mash in a cold room,
-    #: by unit (_learn_rest_extra): well inside the step's own "reached"
-    #: tolerance (CBPiStep.target_reached, 0.5 F / 0.3 C), so the rest's timer
-    #: starts, and inside SENSOR_SETTLED_BAND, so the probes' watch takes a mash
-    #: held there as held, not stuck.
-    REST_HOLD_WITHIN = {"C": 0.15, "F": 0.25}
+    #: How close under its target the rest band holds the mash, by its probe's
+    #: reading, in a cold room (_learn_rest_extra), by unit. Not closer: the
+    #: mash probe has an error of its own (a DS18B20 may read up to 0.5 C off,
+    #: in steps of 0.0625 C), and a probe reading low leaves the real mash that
+    #: much warmer than it says - held closer than this by its reading, the mash
+    #: itself can sit more than 0.5 F over the target. Still inside the step's
+    #: own "reached" tolerance (CBPiStep.target_reached, 0.5 F / 0.3 C), so the
+    #: rest's timer starts, and well inside SENSOR_SETTLED_BAND (0.9 F / 0.5 C),
+    #: so the probes' watch takes a mash held there as held, not stuck.
+    REST_HOLD_WITHIN = {"C": 0.25, "F": 0.45}
     #: How fast the rest band's extra moves, in degrees a second for each
     #: degree the mash sits off REST_HOLD_WITHIN under its target: about a
     #: degree and a half a minute for a mash held a degree under.
