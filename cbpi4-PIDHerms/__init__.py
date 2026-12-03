@@ -16,7 +16,7 @@ import datetime
              Property.Number(label="MashIn_Pump_Within", configurable=True,
                              description="Mash In only, while the tun holds water and no grain: keep the pump off and heat the HLT alone until it is within this many degrees of the mash target, then ask you to start the wort pump - so hot water runs through the hoses for the end of the heat-up only. The element runs flat out either way, so the heat-up takes about as long. Set it wider than the HLT element's proportional band, about 100 / HLT_P degrees, or the element backs off while it waits. If the HLT stops warming while it waits, you are asked for the pump anyway, with a warning. Leave blank to be asked for the pump from the start. The pump never starts by itself: until you start it, nothing heats the mash through the coil."),
              Property.Number(label="Rest_DeltaTemp", configurable=True,
-                             description="With grain in: the most the HLT is held over the mash target once the mash has reached it, in the configured unit. While the mash is still under the target, the HLT may be over it by this plus however far under the mash is, up to DeltaTemp, so the HLT comes down as the mash nears the target and its heat can't carry the mash over a rest, or over the next step's target at the end of a ramp. The wort leaving the coil is no hotter than the HLT, so the enzymes see this little too. In a cold room, where that would hold the mash under the target, the HLT is let up, as far as DeltaTemp, until the mash holds within 0.45 F (0.25 C) of the target by its probe, and comes back down as the mash reaches it. Smaller keeps the mash further from going over. Leave blank for 2 F (1.1 C). Set it to DeltaTemp or more for the HLT to run as before."),
+                             description="With grain in: the most the HLT is held over the mash target once the mash has reached it, in the configured unit. While the mash is still under the target, the HLT may be over it by this plus half of however far under the mash is, up to DeltaTemp, so the HLT comes down as the mash nears the target and its heat can't carry the mash over a rest, or over the next step's target at the end of a ramp. The wort leaving the coil is no hotter than the HLT, so the enzymes see this little too. In a cold room, where that would hold the mash under the target, the HLT is let up, as far as DeltaTemp, until the mash holds within 0.45 F (0.25 C) of the target by its probe, and comes back down as the mash reaches it. Smaller keeps the mash further from going over. Leave blank for 2 F (1.1 C). Set it to DeltaTemp or more for the HLT to run as before."),
              Property.Number(label="P", configurable=True, default_value=2.0,
                              description="P value of the mash (outer) PID, in degrees of HLT offset per degree of mash error. NOTE: these are NOT heater-percent gains and must not be taken from the PID AutoTune plugin - use HLT_P/HLT_I/HLT_D for that."),
              Property.Number(label="I", configurable=True, default_value=0.005,
@@ -148,14 +148,17 @@ class PID_HERMS(CBPiKettleLogic):
     # changed, so starting clean is safer than resuming a stale bias.
     INTEGRAL_CARRY_MAX_AGE = 300
 
-    # How much the mash must rise for the ramp to count as still climbing.
-    # Small and unit-agnostic on purpose: the question is whether the ramp is
-    # moving at all, not how fast.
+    # How much the mash must rise, by unit, for the ramp to count as still
+    # climbing (_mash_is_climbing), judged on the reading smoothed over
+    # CLIMB_SMOOTH_SECONDS. More than two steps of a DS18B20 (0.0625 C, 0.1125
+    # F): a probe flickering a step either way is not a climb. The question is
+    # whether the ramp is moving at all, not how fast.
     #
     # Together with SATURATION_WARN_SECONDS this sets the slowest rise still
-    # counted as progress - 0.05 degrees per 900s, about 0.2 degrees an hour.
-    # Anything slower is a stall in every sense that matters to a brewer.
-    CLIMB_MIN_RISE = 0.05
+    # counted as progress - 0.25 F in 15 minutes, 1 F an hour. Anything slower
+    # is a stall in every sense that matters to a brewer.
+    CLIMB_MIN_RISE = {"C": 0.14, "F": 0.25}
+    CLIMB_SMOOTH_SECONDS = 60.0
 
     # How much hotter the HLT must be than the mash before heat is considered to
     # be flowing. Small: the question is the direction of the gradient, not its
@@ -181,8 +184,13 @@ class PID_HERMS(CBPiKettleLogic):
     #: PID's ceiling has to stay above its floor of 0.
     MIN_REST_BAND = 0.1
     #: How much higher the HLT may be for each degree the mash is still under
-    #: its target, over Rest_DeltaTemp (_rest_band).
-    REST_BAND_PER_DEGREE = 1.0
+    #: its target, over Rest_DeltaTemp (_rest_band). Half a degree, not one:
+    #: an HLT left with nearly twice the mash's heat (a step mash's second
+    #: rest, its sparge water still in it) and a strong coil, with the mash
+    #: probe half a minute behind, otherwise reach the end of a ramp with the
+    #: HLT holding enough heat to carry the mash more than 0.5 F past the next
+    #: rest once the element is off.
+    REST_BAND_PER_DEGREE = 0.5
     #: How close under its target the rest band holds the mash, by its probe's
     #: reading, in a cold room (_learn_rest_extra), by unit. Not closer: the
     #: mash probe has an error of its own (a DS18B20 may read up to 0.5 C off,
@@ -194,8 +202,14 @@ class PID_HERMS(CBPiKettleLogic):
     #: so the probes' watch takes a mash held there as held, not stuck.
     REST_HOLD_WITHIN = {"C": 0.25, "F": 0.45}
     #: How fast the rest band's extra moves, in degrees a second for each
-    #: degree the mash sits off REST_HOLD_WITHIN under its target: about a
-    #: degree and a half a minute for a mash held a degree under.
+    #: degree the mash sits off REST_HOLD_WITHIN under its target, on the
+    #: samples where it moves at all. The outer PID answers once in
+    #: OUTER_LOOP_RATIO samples, and the extra only rises while that answer is
+    #: pinned to the ceiling as it stands now, so in practice it moves about a
+    #: fifth of this: a third of a degree a minute for a mash held a degree
+    #: under. Not faster: at the start of a step the probe still lags the
+    #: dough-in or the climb before, the mash looks settled, and an extra that
+    #: rises at the full rate there opens the band and takes the mash over.
     REST_EXTRA_RATE = 1.0 / 40.0
     #: The mash counts as held back, for the extra to rise, once it has not
     #: risen this much, by unit, in REST_SETTLED_SECONDS - a ramp's own climb is
@@ -209,21 +223,22 @@ class PID_HERMS(CBPiKettleLogic):
         """With grain in: how far over the mash's target the outer loop may ask
         for the HLT now. Once the mash is at its target, Rest_DeltaTemp, plus
         any extra a cold room has been found to need (_learn_rest_extra);
-        while it is still under, that plus however far under it is; never more
-        than `band` (DeltaTemp).
+        while it is still under, that plus REST_BAND_PER_DEGREE (a half) of
+        however far under it is; never more than `band` (DeltaTemp).
 
         A HERMS can heat the mash but never cool it, and the HLT's heat goes on
         reaching the mash for as long as the wort pump runs, whatever the
         element is asked for. Held DeltaTemp over the target as the mash
         arrives, the HLT carries the mash over the rest, or over the next
-        step's target at the end of a ramp. With the HLT and the mash holding
-        about the same heat per degree, an HLT no more over the target than
-        the mash is under it, plus Rest_DeltaTemp, brings the two to no more
-        than about half of Rest_DeltaTemp over the target - and the rest's
-        losses take that. Far from the target it is DeltaTemp, so a ramp is
-        as fast as before; at the target it is the little that holds the rest
-        against its losses. The wort coming out of the coil is no hotter than
-        the HLT, so the enzymes see that little too.
+        step's target at the end of a ramp. An HLT no more over the target than
+        half of how far the mash is under it, plus Rest_DeltaTemp, brings the
+        two to no more than two-thirds of Rest_DeltaTemp over the target, as
+        long as the HLT holds no more than twice the mash's heat per degree
+        (a step mash's HLT, its sparge water still in it) - and the rest's
+        losses take that. Far from the target it is DeltaTemp, so a ramp is as
+        fast as before until its last few degrees; at the target it is the
+        little that holds the rest against its losses. The wort coming out of
+        the coil is no hotter than the HLT, so the enzymes see that little too.
 
         None, an unset rest_delta, or a target or reading that isn't a number:
         `band`, as before.
@@ -441,16 +456,30 @@ class PID_HERMS(CBPiKettleLogic):
         that gains less than CLIMB_MIN_RISE per sample still registers as
         climbing once enough samples have accumulated, rather than being judged
         sample-to-sample and dismissed.
+
+        Judged on the reading smoothed over CLIMB_SMOOTH_SECONDS, not the
+        reading itself: a real probe flickers a step or two either way, and
+        each flicker up from a new low would otherwise count as a climb, so a
+        mash stopped short never stayed "not climbing" long enough to be said.
         """
-        threshold = self.CLIMB_MIN_RISE
+        now = clock.now()
+        value = float(current_temp)
+        kept = getattr(self, "_climb_smooth", None)
+        if kept is None:
+            smooth = value
+        else:
+            smooth, then = kept
+            smooth += (value - smooth) * min(1.0, max(0.0, now - then) / self.CLIMB_SMOOTH_SECONDS)
+        self._climb_smooth = (smooth, now)
+        threshold = self.CLIMB_MIN_RISE.get(getattr(self, "TEMP_UNIT", "C"), self.CLIMB_MIN_RISE["F"])
         anchor = getattr(self, "_climb_anchor", None)
-        if anchor is None or current_temp >= anchor + threshold:
-            self._climb_anchor = current_temp
+        if anchor is None or smooth >= anchor + threshold:
+            self._climb_anchor = smooth
             return True
-        if current_temp < anchor:
+        if smooth < anchor:
             # Going backwards is not climbing, and the new low is the anchor to
             # judge any recovery against.
-            self._climb_anchor = current_temp
+            self._climb_anchor = smooth
             return False
         return False
 
