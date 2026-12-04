@@ -48,6 +48,17 @@ reasonable starting point for a typical electric HLT.
 Check it before going further: set an HLT target, and confirm it settles without
 oscillating or overshooting by more than a degree or so.
 
+The rig these forks are built for runs PID_HERMS with `HLT_P` 20 / `HLT_I` 0.01
+(`HLT_D` 0). With 15 / 0.004167 its HLT settled 1.4 to 2.2 F under its own target
+through a long rest and held there, steady, and after `Sensor_Stale_Seconds` (600 s on
+the rig) the stuck-probe watch took that steady reading for a frozen probe and turned
+the element off: 7 to 12 Goldilocks brews in 100 on the bench's Monte Carlo, with AUTO on
+the HERMS outlet probe. With 20 / 0.01 the HLT reaches its target and there were none. An
+HLT that settles under its target and stays there wants more `HLT_I`, not a longer
+`Sensor_Stale_Seconds`. Its mash probe is checked against a reference thermometer before
+AUTO is switched to it in the mash (the core's `setup/REBUILD-THE-RIG.md`, part 1,
+"Checking a probe"): `REST_HOLD_WITHIN`'s 0.25 F (part 3) assumes a probe checked so.
+
 **2. `DeltaTemp`** — start at 3 (C); blank on a Fahrenheit rig is 5.4. It is the
 ceiling on the early part of a climb, while the mash is well under its target, and the
 most the HLT is let up to in a cold room; near a rest `Rest_DeltaTemp` holds the HLT
@@ -83,14 +94,18 @@ allows"): it is held there on purpose, rather than risk going over. Once the ban
 opened to DeltaTemp in a cold room and the mash still stops short, that is the
 "DeltaTemp may be too small" warning instead.
 
-In a cold room the HLT is let up until the mash probe reads 0.45 F (0.25 C) under the
-rest, and no closer: a mash probe has an error of its own (a DS18B20 may read up to
-0.5 C off), and one reading low leaves the real mash warmer than it says. Held closer,
-the mash itself can go more than 0.5 F over the rest. Check your mash probe against a
-reference thermometer at mash temperature and set its offset (how: the core's
-`setup/REBUILD-THE-RIG.md`, part 1, "Checking a probe"); the hold point is in the
-plugin (`REST_HOLD_WITHIN`), not a setting. It stays inside the step's own "reached"
-tolerance (0.5 F / 0.3 C), so the rest's timer starts.
+In a cold room the HLT is let up until the mash probe reads 0.25 F (0.15 C) under the
+rest, and no closer. That is close enough only for a checked probe: a DS18B20 may read
+up to 0.5 C off, and one reading low leaves the real mash warmer than it says. Check
+your mash probe against a reference thermometer at mash temperature and set its offset
+(how: the core's `setup/REBUILD-THE-RIG.md`, part 1, "Checking a probe"). On the bench's
+Monte Carlo, with the probe in the mash, this holds the mash about 0.2 F nearer its rests
+than 0.45 F did. With a probe checked to within 0.1 C, no brew went more than 0.5 F over
+that didn't at 0.45 F; with one up to 0.5 C off, 14 to 21 brews in 100 went more than
+0.5 F over, against 4 to 17 at 0.45 F. With AUTO on the HERMS outlet probe the mash
+settles further under its rests than this, and the hold point doesn't come into play. It
+is in the plugin (`REST_HOLD_WITHIN`), not a setting. It stays inside the step's own
+"reached" tolerance (0.5 F / 0.3 C), so the rest's timer starts.
 
 **4. Outer loop (`P` / `I` / `D`)** — usually leave these alone. They are in
 **degrees of HLT offset per degree of mash error**, so `P = 2.0` means a 1 C mash
@@ -121,6 +136,7 @@ response, and derivative on a cascaded outer loop mostly amplifies sensor noise.
 
 Changelog:
 
+- 04.12.26: (0.0.9.post17) In a cold room the rest band holds the mash 0.25 F (0.15 C) under its target by its probe again, not 0.45 F (0.25 C), for a mash probe checked against a reference thermometer. On the bench's Monte Carlo (the rig's settings, the probe in the mash, Goldilocks and Test Recipe v5, garages 40-80 F, CraftBeerPi's strike water cut at 0.65) the rests sit about 0.2 F nearer their targets; with the probe checked to within 0.1 C no brew went more than 0.5 F over a rest that didn't at 0.45 F. With an unchecked probe (up to 0.5 C off) it is worse: 14 to 21 brews in 100 more than 0.5 F over, against 4 to 17. With AUTO on the HERMS outlet probe nothing changes here. README: the rig's HLT_P 20 / HLT_I 0.01, and why.
 - 03.12.26: (0.0.9.post16) MashIn's pre-heat no longer goes past its target with a slow mash probe. While the tun holds only water and the HLT is already over the mash target, the HLT is held where the strike water left it until the probe has caught up with the water (it climbs less than 0.5 F in 20 s), then led from there. It only comes into play with AUTO on a probe in the mash; with AUTO on the HERMS outlet probe MashIn asks for the malt as the water moves. On the bench's walk with the rig's 44 s probe and a 500 W/K coil (Test Recipe v5, 80 F garage) the mash had gone 0.64 F over its 126 F rest; now 0.35 F, and all 31 of its mash walks stay within 0.5 F. On those walks the mash takes no longer (a minute less in the middle, at most 3 minutes more); on its Monte Carlo, with tuns losing more heat, the pre-heat takes about 2 minutes longer and the whole mash about 3.
 - 03.12.26: (0.0.9.post15) On the way to a rest the HLT may be over the target by Rest_DeltaTemp plus half of however far under the mash still is, not all of it: an HLT left with nearly twice the mash's heat (a step mash's second rest), a strong coil and a mash probe half a minute behind otherwise carried the mash more than 0.5 F past the rest once the element was off. A climb's end takes about 2 minutes longer. The "DeltaTemp may be too small" warning now comes with a real probe: the mash counts as still climbing only once its reading, smoothed over a minute, has risen 0.25 F (0.14 C), not 0.05, so a probe flickering a step, or a mash creeping a few tenths of a degree an hour, no longer hides a stopped mash. On the bench's Monte Carlo every mash out that stopped short was warned about, and nothing else. README: what DeltaTemp does, and to raise it only when this warning says so.
 - 03.12.26: (0.0.9.post14) In a cold room the rest band holds the mash 0.45 F (0.25 C) under its target by its probe, not 0.25 F (0.15 C): a mash probe's own error (a DS18B20 may read up to 0.5 C off) can put the real mash more than 0.5 F over the target when it is held closer.

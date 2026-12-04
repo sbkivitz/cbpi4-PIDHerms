@@ -192,15 +192,21 @@ class PID_HERMS(CBPiKettleLogic):
     #: rest once the element is off.
     REST_BAND_PER_DEGREE = 0.5
     #: How close under its target the rest band holds the mash, by its probe's
-    #: reading, in a cold room (_learn_rest_extra), by unit. Not closer: the
-    #: mash probe has an error of its own (a DS18B20 may read up to 0.5 C off,
-    #: in steps of 0.0625 C), and a probe reading low leaves the real mash that
-    #: much warmer than it says - held closer than this by its reading, the mash
-    #: itself can sit more than 0.5 F over the target. Still inside the step's
-    #: own "reached" tolerance (CBPiStep.target_reached, 0.5 F / 0.3 C), so the
-    #: rest's timer starts, and well inside SENSOR_SETTLED_BAND (0.9 F / 0.5 C),
-    #: so the probes' watch takes a mash held there as held, not stuck.
-    REST_HOLD_WITHIN = {"C": 0.25, "F": 0.45}
+    #: reading, in a cold room (_learn_rest_extra), by unit. This close only
+    #: for a mash probe checked against a reference thermometer, its offset
+    #: set (the README's tuning, part 3): a DS18B20 may read up to 0.5 C off,
+    #: in steps of 0.0625 C, and a probe reading low leaves the real mash that
+    #: much warmer than it says. On the bench's Monte Carlo (the probe in the
+    #: mash, CraftBeerPi's strike water cut at 0.65), with a probe within 0.1 C
+    #: the mash settled about 0.17 F nearer its rests than at 0.45 F, and its
+    #: worst over a rest rose from about 0.25 F to 0.45 F, no brew going more
+    #: than 0.5 F over that didn't at 0.45 F; with one up to 0.5 C off, 14-21
+    #: brews in 100 went more than 0.5 F over, against 4-17 at 0.45 F. Still
+    #: inside the step's own "reached" tolerance (CBPiStep.target_reached,
+    #: 0.5 F / 0.3 C), so the rest's timer starts, and well inside
+    #: SENSOR_SETTLED_BAND (0.9 F / 0.5 C), so the probes' watch takes a mash
+    #: held there as held, not stuck.
+    REST_HOLD_WITHIN = {"C": 0.15, "F": 0.25}
     #: How fast the rest band's extra moves, in degrees a second for each
     #: degree the mash sits off REST_HOLD_WITHIN under its target, on the
     #: samples where it moves at all. The outer PID answers once in
