@@ -218,6 +218,12 @@ class PID_HERMS(CBPiKettleLogic):
     #: creeping up the last degree.
     REST_SETTLED_RISE = {"C": 0.28, "F": 0.5}
     REST_SETTLED_SECONDS = 60.0
+    #: Water only, with the HLT already over the mash target, the mash probe
+    #: counts as caught up with the water once it has climbed less than
+    #: REST_SETTLED_RISE in this many seconds of brewing time: under 1.5 F
+    #: (0.8 C) a minute, about the fastest a HERMS warms a mash tun, so a
+    #: faster climb is the probe catching up (_water_led).
+    WATER_CAUGHT_UP_SECONDS = 20.0
 
     def _rest_band(self, band, target_temp, current_temp):
         """With grain in: how far over the mash's target the outer loop may ask
@@ -286,18 +292,69 @@ class PID_HERMS(CBPiKettleLogic):
         extra += self.REST_EXTRA_RATE * (short - hold) * float(seconds)
         self._rest_extra = max(0.0, min(float(self.delta) - float(cap), extra))
 
-    def _rest_settled(self, current_temp):
-        """Has the mash stopped climbing: no rise of REST_SETTLED_RISE in REST_SETTLED_SECONDS of brewing time? A
-        new low moves the mark down but not its time, so a mash sinking under the target counts as settled."""
+    def _rest_settled(self, current_temp, mark_attr="_rest_mark", seconds=None):
+        """Has the mash stopped climbing: no rise of REST_SETTLED_RISE in `seconds` (REST_SETTLED_SECONDS) of brewing
+        time? A new low moves the mark down but not its time, so a mash sinking under the target counts as settled.
+        The mark is kept in `mark_attr`, one for each question asked of it."""
         now = clock.now()
         rise = self.REST_SETTLED_RISE.get(getattr(self, "TEMP_UNIT", "C"), self.REST_SETTLED_RISE["F"])
-        mark = getattr(self, "_rest_mark", None)
+        mark = getattr(self, mark_attr, None)
         if mark is None or current_temp >= mark[0] + rise:
-            self._rest_mark = (current_temp, now)
+            setattr(self, mark_attr, (current_temp, now))
             return False
         if current_temp < mark[0]:
-            self._rest_mark = (current_temp, mark[1])
-        return now - mark[1] >= self.REST_SETTLED_SECONDS
+            setattr(self, mark_attr, (current_temp, mark[1]))
+        return now - mark[1] >= (self.REST_SETTLED_SECONDS if seconds is None else seconds)
+
+    def _water_led(self, current_temp, target_temp):
+        """Water only: may the outer loop lead the HLT over the mash target
+        yet? False holds the HLT where it was when the tun began to hold only
+        water (_water_hold_at).
+
+        Hot strike water moved into the mash tun reaches its probe only with
+        the probe's lag: for a minute or more, two with a probe in a
+        thermowell, it reads far under the water it sits in. Led by that
+        reading, the outer loop heats the HLT well over the water for as long
+        as the probe takes to catch up, and winds its integral up on it; by
+        the time the probe reads the pre-heat the water is past it, and the HLT
+        holds more heat than the strike water was heated to, which carries the
+        mash over its first rest once the malt is in. So with the HLT already
+        over the mash target - its heat reaches the water through the coil
+        without the element - the HLT is only held where it was until the
+        probe has caught up (climbing less than REST_SETTLED_RISE in
+        WATER_CAUGHT_UP_SECONDS). Then the outer loop takes over from where
+        the HLT stands, its integral at the HLT's lead over the target, so it
+        neither drops the HLT to the target nor heats it further at once. An
+        HLT at or under the target, or one that can't be read, is led at
+        once: the element is what heats the water then. Starts afresh each
+        time the tun holds only water again."""
+        hold = getattr(self, "_water_hold_at", None)
+        if hold is False:
+            return True
+        if hold is None:
+            try:
+                hlt = float(self.HLT_Temp)
+                over = math.isfinite(hlt) and hlt > float(target_temp)
+            except (TypeError, ValueError):
+                over = False
+            self._water_hold_at = hold = hlt if over else False
+            self._water_mark = None
+            if hold is False:
+                return True
+            logging.info("PIDHerms: the HLT is held at %.1f %s, over the %.1f %s mash target, until the mash "
+                         "probe has caught up with the water", hold, self.TEMP_UNIT, float(target_temp),
+                         self.TEMP_UNIT)
+        if not self._rest_settled(float(current_temp), "_water_mark", self.WATER_CAUGHT_UP_SECONDS):
+            return False
+        self._water_hold_at = False
+        try:
+            hlt = float(self.HLT_Temp)
+            self.pid._iTerm = min(float(self.pid._outputMax), max(0.0, hlt - float(target_temp)))
+            logging.info("PIDHerms: the mash probe has caught up with the water at %.1f %s; the HLT is led from "
+                         "%.1f %s", float(current_temp), self.TEMP_UNIT, hlt, self.TEMP_UNIT)
+        except (TypeError, ValueError, AttributeError):
+            pass
+        return True
 
     def _clamp_hlt_setpoint(self, hlt_setpoint, target_temp):
         """Cap the HLT demand at the mash target when nothing is flowing.
@@ -1623,10 +1680,15 @@ class PID_HERMS(CBPiKettleLogic):
                 # integral cannot wind up against the cap. Full mash demand targets
                 # mash_target + DeltaTemp; as the mash nears its target the offset eases
                 # back toward mash_target, so at rest the HLT sits close to the mash.
-                hlt_setpoint = self._clamp_hlt_setpoint(
-                    target_temp + self.pid.calc(current_temp, target_temp),
-                    target_temp,
-                )
+                if getattr(self, "grain_present", True):
+                    self._water_hold_at = None
+                if getattr(self, "grain_present", True) or self._water_led(current_temp, target_temp):
+                    hlt_setpoint = self._clamp_hlt_setpoint(
+                        target_temp + self.pid.calc(current_temp, target_temp),
+                        target_temp,
+                    )
+                else:
+                    hlt_setpoint = self._clamp_hlt_setpoint(self._water_hold_at, target_temp)
                 if getattr(self, "grain_present", True) and mash_pumping:
                     self._learn_rest_extra(target_temp, current_temp, self.sample_time)
 
