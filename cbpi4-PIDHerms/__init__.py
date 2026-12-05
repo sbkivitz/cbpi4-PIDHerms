@@ -4,6 +4,7 @@ from cbpi.api import *
 from cbpi.api import clock
 from cbpi.api.dataclasses import NotificationType
 import math
+import re
 import time
 import datetime
 
@@ -191,6 +192,21 @@ class PID_HERMS(CBPiKettleLogic):
     #: HLT holding enough heat to carry the mash more than 0.5 F past the next
     #: rest once the element is off.
     REST_BAND_PER_DEGREE = 0.5
+    #: The least target a step can have and still be the mash-out
+    #: (_at_mash_out), by unit. Under it a step is a rest whose enzymes the rest
+    #: band protects: an alpha-amylase rest goes to about 162 F (72 C).
+    MASH_OUT_FROM = {"C": 74.0, "F": 165.0}
+    #: At the mash-out the rest band is off, and the HLT may lead the step's
+    #: target by this much, by unit, or by DeltaTemp where that is more. A
+    #: mash-out may go up to 2 F over its target - the enzymes are being
+    #: stopped, not kept - while every other rest and ramp keeps to 0.5 F. On
+    #: the bench's Monte Carlo (the rig's settings, Goldilocks and Test Recipes
+    #: v5, v6 and v6c, garages 40-80 F, the probe in the mash or at the HERMS
+    #: out, a checked probe or one 0.5 C off; 1600 brews) 8 F kept every brew
+    #: within 2 F (at most 1.98 F, with the probe 0.5 C off), and brought the
+    #: mash-out's timer in 8 to 25 minutes in the median, not 12 to 33; 10 F
+    #: took 7 brews past 2 F.
+    MASH_OUT_LEAD = {"C": 4.4, "F": 8.0}
     #: How close under its target the rest band holds the mash, by its probe's
     #: reading, in a cold room (_learn_rest_extra), by unit. This close only
     #: for a mash probe checked against a reference thermometer, its offset
@@ -266,6 +282,56 @@ class PID_HERMS(CBPiKettleLogic):
         if not (math.isfinite(short) and math.isfinite(cap)):
             return band
         return max(self.MIN_REST_BAND, min(band, cap + self.REST_BAND_PER_DEGREE * max(0.0, short)))
+
+    #: A step that ends the mash, by its name, where the core can't say (StepController._ends_mash): Mash Out,
+    #: Mashout, Mash-Out, End of Mash, as BeerSmith and the core's imports name it.
+    MASH_OUT_NAME = re.compile(r"^(?:step \d+ )?(?:mash ?out|end of mash)(?: |$)")
+
+    def _at_mash_out(self, target_temp):
+        """Is the step heating this mash tun now its mash-out?
+
+        The running step (CraftBeerPi's StepController, the one ACTIVE) must be on this kettle, its target - the
+        kettle's - at least MASH_OUT_FROM, and either named for a mash out (StepController._ends_mash: Mash Out,
+        Mashout, End of Mash, as imports name it) or the last step that heats this mash tun, everything after it
+        on other kettles (the sparge on the HLT, the boil). A name alone isn't enough: a "Mash Out" at 160 F is a
+        rest. Without a running step (AUTO alone), a profile, or on any error, False: the rest band as for any rest.
+        """
+        try:
+            unit = getattr(self, "TEMP_UNIT", "C")
+            if float(target_temp) < self.MASH_OUT_FROM.get(unit, self.MASH_OUT_FROM["C"]):
+                return False
+            stepper = getattr(getattr(self, "cbpi", None), "step", None)
+            profile = list(getattr(stepper, "profile", None) or [])
+
+            def kettle_of(step):
+                props = getattr(step, "props", None)
+                return props.get("Kettle") if props is not None and hasattr(props, "get") else None
+
+            def active(step):
+                status = getattr(step, "status", None)
+                return getattr(status, "value", status) == "A"
+
+            at = next((i for i, s in enumerate(profile) if active(s) and kettle_of(s) == self.id), None)
+            if at is None:
+                return False
+            step = profile[at]
+            ends_mash = getattr(type(stepper), "_ends_mash", None)
+            if callable(ends_mash):
+                named = bool(ends_mash(step))
+            else:
+                name = re.sub(r"([a-z])([A-Z])", r"\1 \2", str(getattr(step, "name", "") or ""))
+                named = bool(self.MASH_OUT_NAME.match(re.sub(r"[^a-z0-9]+", " ", name.lower()).strip()))
+            last = not any(kettle_of(s) == self.id for s in profile[at + 1:])
+            return named or last
+        except Exception as e:  # noqa: BLE001 - not knowing is a rest
+            logging.debug("PIDHerms: could not tell whether this is the mash-out: %s", e)
+            return False
+
+    def _mash_out_band(self):
+        """How far over the target the HLT may be led at the mash-out: MASH_OUT_LEAD, or DeltaTemp where that is
+        more, with no rest band."""
+        lead = self.MASH_OUT_LEAD.get(getattr(self, "TEMP_UNIT", "C"), self.MASH_OUT_LEAD["C"])
+        return max(float(self.delta), float(lead))
 
     def _learn_rest_extra(self, target_temp, current_temp, seconds):
         """In a cold room the rest's losses need the HLT further over the target
@@ -1662,9 +1728,13 @@ class PID_HERMS(CBPiKettleLogic):
                     else getattr(self, "mashin_delta", self.delta)
                 )
                 # With grain in, the HLT comes down to the rest's band as the
-                # mash nears its target (_rest_band).
+                # mash nears its target (_rest_band); at the mash-out, which may
+                # go a little over, it is led by _mash_out_band, with no rest band.
                 if getattr(self, "grain_present", True):
-                    wanted_band = self._rest_band(wanted_band, target_temp, current_temp)
+                    if self._at_mash_out(target_temp):
+                        wanted_band = self._mash_out_band()
+                    else:
+                        wanted_band = self._rest_band(wanted_band, target_temp, current_temp)
                 if wanted_band != active_band:
                     try:
                         self.pid.set_output_max(wanted_band)

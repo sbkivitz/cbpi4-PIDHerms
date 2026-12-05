@@ -107,6 +107,21 @@ settles further under its rests than this, and the hold point doesn't come into 
 is in the plugin (`REST_HOLD_WITHIN`), not a setting. It stays inside the step's own
 "reached" tolerance (0.5 F / 0.3 C), so the rest's timer starts.
 
+**The mash-out** is led harder, with nothing to set. The step running on this mash tun
+counts as the mash-out when its target is 165 F (74 C) or more and it is either named for
+a mash out (Mash Out, Mashout, End of Mash, as BeerSmith and the imports name it) or the
+last step that heats this mash tun, the sparge and the boil being on other kettles. A
+"Mash Out" at 160 F is a rest; so is a 168 F step with another rest after it on the mash
+tun, and AUTO with no step running. At the mash-out there is no rest band: the HLT may lead
+the target by up to 8 F (4.4 C, `MASH_OUT_LEAD`), or by DeltaTemp where that is more. The
+mash may go up to 2 F over a mash-out, as the enzymes are being stopped rather than kept;
+every other rest and ramp keeps to 0.5 F. On the bench's Monte Carlo (the rig's settings,
+Goldilocks and Test Recipes v5, v6 and v6c, garages 40-80 F, a checked probe and one 0.5 C
+off, 100 brews each) the mash-out's timer started in 17 minutes for Goldilocks with the
+probe in the mash (27 before) and 12 at the HERMS outlet (16.5), at worst 32 (60), and no
+brew went more than 2 F over; a lead of 10 F took 7 in 1600 past it. The HLT ends the
+mash-out about a degree hotter, so the sparge water starts up to about 175 F.
+
 **4. Outer loop (`P` / `I` / `D`)** — usually leave these alone. They are in
 **degrees of HLT offset per degree of mash error**, so `P = 2.0` means a 1 C mash
 error asks for 2 C of HLT offset, bounded by `DeltaTemp` (with grain in, by the rest band
@@ -136,6 +151,7 @@ response, and derivative on a cascaded outer loop mostly amplifies sensor noise.
 
 Changelog:
 
+- 04.12.26: (0.0.9.post18) The mash-out may go up to 2 F over its target, and gets there sooner. The running step on this mash tun at 165 F (74 C) or more, named for a mash out or the last step that heats this mash tun, has no rest band: the HLT is led by up to 8 F (4.4 C) or DeltaTemp, whichever is more. Every other rest and ramp keeps the 0.5 F rule, and AUTO with no step running keeps the rest band. On the bench's Monte Carlo (the rig's settings, four recipes, garages 40-80 F, both probe positions, a checked probe and one 0.5 C off) the mash-out's timer starts in 8 to 25 minutes in the median, against 12 to 33, at worst 32 against 60 (and 4 in 1600 that never got there), and no brew went more than 2 F over (at most 1.98 F with an unchecked probe, 1.69 F with a checked one). Nothing to set.
 - 04.12.26: (0.0.9.post17) In a cold room the rest band holds the mash 0.25 F (0.15 C) under its target by its probe again, not 0.45 F (0.25 C), for a mash probe checked against a reference thermometer. On the bench's Monte Carlo (the rig's settings, the probe in the mash, Goldilocks and Test Recipe v5, garages 40-80 F, CraftBeerPi's strike water cut at 0.65) the rests sit about 0.2 F nearer their targets; with the probe checked to within 0.1 C no brew went more than 0.5 F over a rest that didn't at 0.45 F. With an unchecked probe (up to 0.5 C off) it is worse: 14 to 21 brews in 100 more than 0.5 F over, against 4 to 17. With AUTO on the HERMS outlet probe nothing changes here. README: the rig's HLT_P 20 / HLT_I 0.01, and why.
 - 03.12.26: (0.0.9.post16) MashIn's pre-heat no longer goes past its target with a slow mash probe. While the tun holds only water and the HLT is already over the mash target, the HLT is held where the strike water left it until the probe has caught up with the water (it climbs less than 0.5 F in 20 s), then led from there. It only comes into play with AUTO on a probe in the mash; with AUTO on the HERMS outlet probe MashIn asks for the malt as the water moves. On the bench's walk with the rig's 44 s probe and a 500 W/K coil (Test Recipe v5, 80 F garage) the mash had gone 0.64 F over its 126 F rest; now 0.35 F, and all 31 of its mash walks stay within 0.5 F. On those walks the mash takes no longer (a minute less in the middle, at most 3 minutes more); on its Monte Carlo, with tuns losing more heat, the pre-heat takes about 2 minutes longer and the whole mash about 3.
 - 03.12.26: (0.0.9.post15) On the way to a rest the HLT may be over the target by Rest_DeltaTemp plus half of however far under the mash still is, not all of it: an HLT left with nearly twice the mash's heat (a step mash's second rest), a strong coil and a mash probe half a minute behind otherwise carried the mash more than 0.5 F past the rest once the element was off. A climb's end takes about 2 minutes longer. The "DeltaTemp may be too small" warning now comes with a real probe: the mash counts as still climbing only once its reading, smoothed over a minute, has risen 0.25 F (0.14 C), not 0.05, so a probe flickering a step, or a mash creeping a few tenths of a degree an hour, no longer hides a stopped mash. On the bench's Monte Carlo every mash out that stopped short was warned about, and nothing else. README: what DeltaTemp does, and to raise it only when this warning says so.
