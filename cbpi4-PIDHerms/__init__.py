@@ -530,6 +530,60 @@ class PID_HERMS(CBPiKettleLogic):
             self._logger.warning("PIDHerms: could not find the HLT kettle: %s", e)
         return None
 
+    def _sync_selected_hlt_target(self):
+        """Track any external change to the HLT kettle's target_temp (for
+        example from the faceplate) so the brewer's chosen HLT SV is honoured
+        and restored on stop instead of being overwritten."""
+        hlt = getattr(self, "_hlt_kettle", None)
+        if hlt is None or getattr(hlt, "id", None) == getattr(self, "id", None):
+            return
+        current = getattr(hlt, "target_temp", None)
+        last_pub = getattr(self, "_last_published_hlt_sv", None)
+        if last_pub is None:
+            if current is not None:
+                self._hlt_target_before = current
+            return
+        try:
+            changed = (
+                current is None
+                or not math.isfinite(float(current))
+                or abs(float(current) - float(last_pub)) > 1e-6
+            )
+        except (TypeError, ValueError):
+            changed = True
+        if changed:
+            self._hlt_target_before = current
+
+    def _selected_hlt_target(self):
+        """The HLT's own selected target (HLT SV) as a positive finite float,
+        or None when unset or non-positive."""
+        self._sync_selected_hlt_target()
+        raw = getattr(self, "_hlt_target_before", None)
+        if raw is None or str(raw).strip() == "":
+            return None
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(value) or value <= 0:
+            return None
+        return value
+
+    def _pause_mash_sensor_watch(self):
+        """Pause the mash sensor's repeated-value watch while no wort flows, so
+        restarting the pump after a pause does not count paused seconds as a
+        frozen probe."""
+        try:
+            sensor_id = getattr(getattr(self, "kettle", None), "sensor", None)
+            watch = getattr(self, "_sensor_watch", None)
+            if sensor_id and isinstance(watch, dict) and sensor_id in watch:
+                entry = watch[sensor_id]
+                now = clock.now()
+                entry["changed_at"] += now - entry.get("seen_at", now)
+                entry["seen_at"] = now
+        except Exception:  # noqa: BLE001
+            pass
+
     async def _publish_hlt_setpoint(self, value):
         """Show the commanded HLT setpoint in the interface.
 
@@ -550,10 +604,15 @@ class PID_HERMS(CBPiKettleLogic):
         # own output. That is worth two lines.
         if getattr(self._hlt_kettle, "id", None) == self.id:
             return
+        self._sync_selected_hlt_target()
         rounded = round(float(value), 1)
-        if not math.isfinite(rounded) or self._hlt_kettle.target_temp == rounded:
+        if not math.isfinite(rounded):
+            return
+        if self._hlt_kettle.target_temp == rounded:
+            self._last_published_hlt_sv = rounded
             return
         self._hlt_kettle.target_temp = rounded
+        self._last_published_hlt_sv = rounded
         try:
             await self.cbpi.kettle.push_udpate()
         except Exception as e:
@@ -568,6 +627,7 @@ class PID_HERMS(CBPiKettleLogic):
         self.kettle, self.heater, self.agitator = None, None, None
         self._hlt_kettle = None
         self._hlt_target_before = None
+        self._last_published_hlt_sv = None
         self._sensor_watch = {}
         self.sensor_stale_seconds = self.DEFAULT_SENSOR_STALE_SECONDS
         self.pump_rest_enabled = True
@@ -1180,6 +1240,8 @@ class PID_HERMS(CBPiKettleLogic):
         # Give the HLT its own setpoint back. While the cascade was running its
         # displayed target was whatever the outer loop was commanding; leaving
         # that behind would silently replace the number the brewer configured.
+        if getattr(self, "_last_published_hlt_sv", None) is not None:
+            self._sync_selected_hlt_target()
         if getattr(self, "_hlt_kettle", None) is not None and \
                 getattr(self, "_hlt_target_before", None) is not None:
             self._hlt_kettle.target_temp = self._hlt_target_before
@@ -1191,6 +1253,7 @@ class PID_HERMS(CBPiKettleLogic):
                 )
         self._hlt_kettle = None
         self._hlt_target_before = None
+        self._last_published_hlt_sv = None
     
     def _pump_core_can_say(self):
         """Whether the core keeps the brewer's pump starts (StepController.may_start_pump). On an older core the pump
@@ -1573,14 +1636,85 @@ class PID_HERMS(CBPiKettleLogic):
                 self.heat_available = False
                 await clock.sleep(self.sample_time)
                 continue
-            # No heat through the coil without flow: while the wort pump waits for the brewer to start it
-            # (pump_control), the element is left alone as above.
-            if getattr(self, "_waiting_for_pump", False):
-                if heater_is_on:
+            # Whenever the wort pump is stopped after the strike water is in -
+            # waiting for the brewer to start or restart the pump, or held
+            # during dough-in - no heat reaches the mash, so actively hold the
+            # HLT at its own selected target (HLT SV) instead of letting it
+            # cool freely. Leave the mash outer PID untouched so its integral
+            # does not wind up while nothing flows.
+            if getattr(self, "_waiting_for_pump", False) or getattr(self, "pump_hold", False):
+                self.heat_available = False
+                self._pause_mash_sensor_watch()
+                hlt_hold = self._selected_hlt_target()
+                if hlt_hold is None:
+                    if heater_is_on:
+                        await self.actor_off(self.heater)
+                        heater_is_on = False
+                        heat_percent_old = 0
+                    await clock.sleep(self.sample_time)
+                    continue
+                self.HLT_Temp, hlt_fault = self._read_trusted_temp(
+                    self.sensor, "HLT", hlt_hold
+                )
+                if hlt_fault:
                     await self.actor_off(self.heater)
                     heater_is_on = False
                     heat_percent_old = 0
-                self.heat_available = False
+                    await self._publish_hlt_setpoint(hlt_hold)
+                    if sensor_fault_notified != "hlt":
+                        sensor_fault_notified = "hlt"
+                        message = "{} - heater turned off".format(hlt_fault)
+                        getattr(self, "_logger", logging.getLogger(type(self).__name__)).error(
+                            "PIDHerms: %s", message
+                        )
+                        self.cbpi.notify(
+                            "PIDHerms",
+                            message,
+                            NotificationType.ERROR,
+                        )
+                    await clock.sleep(self.sample_time)
+                    continue
+                if sensor_fault_notified == "hlt":
+                    self.cbpi.notify(
+                        "PIDHerms",
+                        "Temperature readings restored - heating resumed",
+                        NotificationType.INFO,
+                    )
+                    sensor_fault_notified = None
+
+                await self._publish_hlt_setpoint(hlt_hold)
+                hlt_setpoint = hlt_hold
+                heat_percent = self.hlt_pid.calc(self.HLT_Temp, hlt_hold)
+                if not math.isfinite(heat_percent):
+                    await self.actor_off(self.heater)
+                    heater_is_on = False
+                    heat_percent_old = 0
+                    self.hlt_pid.reset()
+                    if not demand_fault_notified:
+                        demand_fault_notified = True
+                        message = (
+                            "The PID's output is not a number - heater turned off. "
+                            "Check P, I and D, and HLT_P, HLT_I and HLT_D."
+                        )
+                        getattr(self, "_logger", logging.getLogger(type(self).__name__)).error(
+                            "PIDHerms: %s", message
+                        )
+                        self.cbpi.notify("PIDHerms", message, NotificationType.ERROR)
+                    await clock.sleep(self.sample_time)
+                    continue
+                if demand_fault_notified:
+                    demand_fault_notified = False
+                    self.cbpi.notify(
+                        "PIDHerms",
+                        "The PID's output is a number again - heating resumed",
+                        NotificationType.INFO,
+                    )
+                heater_is_on, heat_percent_old = await self._drive_heater(
+                    heat_percent, heater_is_on, heat_percent_old
+                )
+                if self.pid_logging_enabled():
+                    self.log_data("duty", round(float(heat_percent), 2))
+                    self.log_data("hlt_setpoint", round(float(hlt_setpoint), 2))
                 await clock.sleep(self.sample_time)
                 continue
             # Parsed before the sensor reads because the repeated-value watch
@@ -1860,48 +1994,9 @@ class PID_HERMS(CBPiKettleLogic):
                     NotificationType.INFO,
                 )
 
-            # Drive the actor from what it IS doing, not from what this loop
-            # last told it to do.
-            #
-            # Commanding only on a transition believed from locals such as
-            # heater_is_on and heat_percent_old would leave the loop wrong for
-            # the rest of the brew once anything else touched the actor: switch
-            # the element off from the dashboard and the loop would go on
-            # believing it was driving it and never command again.
-            #
-            # ActorController.set_power() only forwards a number to the
-            # instance; it never changes state. For a plain GPIOActor that
-            # means a demand of 0% would leave the actor nominally on at 0% duty
-            # rather than genuinely off, which is why the off below exists at
-            # all.
-            actual_on, actual_power, known = self._heater_now()
-            if not known:
-                actual_on = heater_is_on
-                actual_power = heat_percent_old
-
-            if heat_percent > 0:
-                if not actual_on:
-                    await self.actor_on(self.heater, heat_percent)
-                elif actual_power != heat_percent:
-                    await self.actor_set_power(self.heater, heat_percent)
-                heater_is_on = True
-                heat_percent_old = heat_percent
-            else:
-                # Off on the first decision that asks for nothing. Until it is
-                # commanded the element keeps the duty it last had, so waiting
-                # a few decisions to spare a relay some switching would buy
-                # that with heat nobody asked for. Not worth it on any actor:
-                # an SSR does not wear; an actor that only switches - the
-                # generic MQTT actor has no set_power - would run at full power
-                # while it waited; and a contactor on GPIOActor already
-                # switches once a period at any duty between 0 and 100%.
-                #
-                # Unconditional: if this were guarded on the local flag, a
-                # swallowed failure would flip it and the loop would never
-                # retry.
-                await self.actor_off(self.heater)
-                heater_is_on = False
-                heat_percent_old = 0
+            heater_is_on, heat_percent_old = await self._drive_heater(
+                heat_percent, heater_is_on, heat_percent_old
+            )
 
             # Record what the cascade asked for, when the brewer wants it.
             #
@@ -1921,6 +2016,23 @@ class PID_HERMS(CBPiKettleLogic):
                     pass
 
             await clock.sleep(self.sample_time)
+
+    async def _drive_heater(self, heat_percent, heater_is_on, heat_percent_old):
+        """Drive the heater actor from what it IS doing, not from what this
+        loop last told it to do."""
+        actual_on, actual_power, known = self._heater_now()
+        if not known:
+            actual_on = heater_is_on
+            actual_power = heat_percent_old
+
+        if heat_percent > 0:
+            if not actual_on:
+                await self.actor_on(self.heater, heat_percent)
+            elif actual_power != heat_percent:
+                await self.actor_set_power(self.heater, heat_percent)
+            return True, heat_percent
+        await self.actor_off(self.heater)
+        return False, 0
 
 
     def _heater_now(self):
@@ -2178,8 +2290,10 @@ class PID_HERMS(CBPiKettleLogic):
             self.sensor = self.props.get("HLT_Sensor", None)
 
             # Remember the HLT's own setpoint before the cascade starts
-            # overwriting the displayed one, so on_stop can put it back.
+            # overwriting the displayed one, so on_stop can put it back and
+            # pump-stopped pauses can hold the HLT at it.
             self._hlt_kettle = self._find_hlt_kettle()
+            self._last_published_hlt_sv = None
             if self._hlt_kettle is not None:
                 self._hlt_target_before = self._hlt_kettle.target_temp
                 logging.info(
