@@ -598,27 +598,6 @@ class PID_HERMS(CBPiKettleLogic):
             return mash_target
         return min(selected, mash_target)
 
-    def _water_only_hlt_cap(self, target_temp):
-        """While the tun holds only water (grain_present False), if the HLT
-        already has a selected target genuinely above MashIn's target (such as
-        BrewStart's strike cut, more than 0.5 deg above target), never let
-        MashIn_DeltaTemp drive the HLT hotter than that strike cut. When
-        BrewStart heated the HLT to MashIn's target (or lower), or no HLT
-        target is set, return None so MashIn keeps normal headroom to overcome
-        ambient loss and reach target."""
-        if getattr(self, "grain_present", True):
-            return None
-        selected = self._selected_hlt_target()
-        if selected is None:
-            return None
-        try:
-            target = float(target_temp)
-        except (TypeError, ValueError):
-            return None
-        if not math.isfinite(target) or selected <= target + 0.5:
-            return None
-        return selected
-
     def _pause_mash_sensor_watch(self):
         """Pause the mash sensor's repeated-value watch while no wort flows, so
         restarting the pump after a pause does not count paused seconds as a
@@ -1916,16 +1895,11 @@ class PID_HERMS(CBPiKettleLogic):
                 # With grain in, the HLT comes down to the rest's band as the
                 # mash nears its target (_rest_band); at the mash-out, which may
                 # go a little over, it is led by _mash_out_band, with no rest band.
-                # While water-only after BrewStart heated a strike cut, never
-                # drive the HLT hotter than that strike cut (_water_only_hlt_cap).
-                water_cap = self._water_only_hlt_cap(target_temp)
                 if getattr(self, "grain_present", True):
                     if self._at_mash_out(target_temp):
                         wanted_band = self._mash_out_band()
                     else:
                         wanted_band = self._rest_band(wanted_band, target_temp, current_temp)
-                elif water_cap is not None:
-                    wanted_band = min(wanted_band, max(self.MIN_REST_BAND, water_cap - target_temp))
                 if wanted_band != active_band:
                     try:
                         self.pid.set_output_max(wanted_band)
@@ -1956,8 +1930,6 @@ class PID_HERMS(CBPiKettleLogic):
                     )
                 else:
                     hlt_setpoint = self._clamp_hlt_setpoint(self._water_hold_at, target_temp)
-                if water_cap is not None:
-                    hlt_setpoint = min(hlt_setpoint, water_cap)
                 if getattr(self, "grain_present", True) and mash_pumping:
                     self._learn_rest_extra(target_temp, current_temp, self.sample_time)
 
