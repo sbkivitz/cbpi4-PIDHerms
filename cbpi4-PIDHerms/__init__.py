@@ -600,10 +600,12 @@ class PID_HERMS(CBPiKettleLogic):
 
     def _water_only_hlt_cap(self, target_temp):
         """While the tun holds only water (grain_present False), if the HLT
-        already has a selected target at or above MashIn's target (such as
-        BrewStart's strike cut), never let MashIn_DeltaTemp drive the HLT
-        hotter than that strike cut. Cold-start MashIn (target_temp above the
-        HLT's prior target, or no HLT target set) keeps MashIn_DeltaTemp."""
+        already has a selected target genuinely above MashIn's target (such as
+        BrewStart's strike cut, more than 0.5 deg above target), never let
+        MashIn_DeltaTemp drive the HLT hotter than that strike cut. When
+        BrewStart heated the HLT to MashIn's target (or lower), or no HLT
+        target is set, return None so MashIn keeps normal headroom to overcome
+        ambient loss and reach target."""
         if getattr(self, "grain_present", True):
             return None
         selected = self._selected_hlt_target()
@@ -613,7 +615,7 @@ class PID_HERMS(CBPiKettleLogic):
             target = float(target_temp)
         except (TypeError, ValueError):
             return None
-        if not math.isfinite(target) or target > selected:
+        if not math.isfinite(target) or selected <= target + 0.5:
             return None
         return selected
 
