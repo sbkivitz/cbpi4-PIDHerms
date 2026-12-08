@@ -569,6 +569,54 @@ class PID_HERMS(CBPiKettleLogic):
             return None
         return value
 
+    def _stopped_pump_hlt_target(self):
+        """What to hold the HLT at while the wort pump is stopped after strike
+        water is in.
+
+        Before grain is in (grain_present False, e.g. MashIn right after
+        BrewStart NEXT while waiting for the wort pump): hold the HLT at its
+        own selected target (BrewStart's strike cut).
+
+        Once grain is present (during MashIn's grain-add hold, after MashIn
+        NEXT in Saccharification/rests while waiting for the wort pump, or on
+        a mid-rest pump stop): cap the hold at the mash target (target_temp) so
+        the HLT is never held hotter than the mash rest, preventing overshoot
+        when the pump restarts. Returns None (element off) when no valid
+        positive target exists."""
+        selected = self._selected_hlt_target()
+        if not getattr(self, "grain_present", True):
+            return selected
+        try:
+            mash_target = float(self.get_kettle_target_temp(self.id))
+            if not math.isfinite(mash_target) or mash_target <= 0:
+                mash_target = None
+        except (TypeError, ValueError):
+            mash_target = None
+        if mash_target is None:
+            return None
+        if selected is None:
+            return mash_target
+        return min(selected, mash_target)
+
+    def _water_only_hlt_cap(self, target_temp):
+        """While the tun holds only water (grain_present False), if the HLT
+        already has a selected target at or above MashIn's target (such as
+        BrewStart's strike cut), never let MashIn_DeltaTemp drive the HLT
+        hotter than that strike cut. Cold-start MashIn (target_temp above the
+        HLT's prior target, or no HLT target set) keeps MashIn_DeltaTemp."""
+        if getattr(self, "grain_present", True):
+            return None
+        selected = self._selected_hlt_target()
+        if selected is None:
+            return None
+        try:
+            target = float(target_temp)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(target) or target > selected:
+            return None
+        return selected
+
     def _pause_mash_sensor_watch(self):
         """Pause the mash sensor's repeated-value watch while no wort flows, so
         restarting the pump after a pause does not count paused seconds as a
@@ -1638,14 +1686,16 @@ class PID_HERMS(CBPiKettleLogic):
                 continue
             # Whenever the wort pump is stopped after the strike water is in -
             # waiting for the brewer to start or restart the pump, or held
-            # during dough-in - no heat reaches the mash, so actively hold the
-            # HLT at its own selected target (HLT SV) instead of letting it
-            # cool freely. Leave the mash outer PID untouched so its integral
-            # does not wind up while nothing flows.
+            # during dough-in - no heat reaches the mash. Before grain is in
+            # (MashIn waiting for wort pump), hold the HLT at its strike-cut
+            # target; once grain is present (grain-add hold, after MashIn NEXT,
+            # or mid-rest pause), cap the hold at the mash target so the HLT is
+            # never heated above the rest. Leave the mash outer PID untouched
+            # so its integral does not wind up while nothing flows.
             if getattr(self, "_waiting_for_pump", False) or getattr(self, "pump_hold", False):
                 self.heat_available = False
                 self._pause_mash_sensor_watch()
-                hlt_hold = self._selected_hlt_target()
+                hlt_hold = self._stopped_pump_hlt_target()
                 if hlt_hold is None:
                     if heater_is_on:
                         await self.actor_off(self.heater)
@@ -1864,11 +1914,16 @@ class PID_HERMS(CBPiKettleLogic):
                 # With grain in, the HLT comes down to the rest's band as the
                 # mash nears its target (_rest_band); at the mash-out, which may
                 # go a little over, it is led by _mash_out_band, with no rest band.
+                # While water-only after BrewStart heated a strike cut, never
+                # drive the HLT hotter than that strike cut (_water_only_hlt_cap).
+                water_cap = self._water_only_hlt_cap(target_temp)
                 if getattr(self, "grain_present", True):
                     if self._at_mash_out(target_temp):
                         wanted_band = self._mash_out_band()
                     else:
                         wanted_band = self._rest_band(wanted_band, target_temp, current_temp)
+                elif water_cap is not None:
+                    wanted_band = min(wanted_band, max(self.MIN_REST_BAND, water_cap - target_temp))
                 if wanted_band != active_band:
                     try:
                         self.pid.set_output_max(wanted_band)
@@ -1899,6 +1954,8 @@ class PID_HERMS(CBPiKettleLogic):
                     )
                 else:
                     hlt_setpoint = self._clamp_hlt_setpoint(self._water_hold_at, target_temp)
+                if water_cap is not None:
+                    hlt_setpoint = min(hlt_setpoint, water_cap)
                 if getattr(self, "grain_present", True) and mash_pumping:
                     self._learn_rest_extra(target_temp, current_temp, self.sample_time)
 
